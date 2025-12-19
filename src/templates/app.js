@@ -42,11 +42,14 @@ Devvit.addCustomPostType({
             // 0. Handle User Info Request (Identity Hotswap)
             if (msg.type === 'getUserInfo') {
               (async () => {
+                const DEFAULT_AVATAR = 'https://www.redditstatic.com/avatars/avatar_default_02_FF4500.png';
                 try {
                   const currUser = await context.reddit.getCurrentUser();
+                  
                   if (currUser) {
                     let snoovatar = null;
                     try {
+                        // Robustly fetch Snoovatar
                         snoovatar = await context.reddit.getSnoovatarUrl(currUser.username);
                     } catch (err) {
                         console.warn('Failed to fetch snoovatar:', err);
@@ -57,29 +60,22 @@ Devvit.addCustomPostType({
                         payload: {
                             id: currUser.id,
                             username: currUser.username,
-                            avatarUrl: snoovatar || 'https://www.redditstatic.com/avatars/avatar_default_02_FF4500.png'
+                            avatarUrl: snoovatar || DEFAULT_AVATAR
                         }
                     });
                   } else {
-                    // Not logged in or guest
-                    context.ui.webView.postMessage('gameview', {
-                        type: 'setUserInfo',
-                        payload: {
-                            id: 'guest',
-                            username: 'Guest',
-                            avatarUrl: 'https://www.redditstatic.com/avatars/avatar_default_02_FF4500.png'
-                        }
-                    });
+                    throw new Error("No user logged in");
                   }
                 } catch (e) {
-                  console.warn('Could not fetch Reddit user info:', e);
-                  // Send fallback guest info
+                  // If ServerCallRequired or other error, fallback to Guest gracefully
+                  console.warn('Identity Sync Fallback:', e);
+                  
                   context.ui.webView.postMessage('gameview', {
                     type: 'setUserInfo',
                     payload: {
-                      id: 'guest',
+                      id: 'guest_' + Math.floor(Math.random() * 10000),
                       username: 'Guest',
-                      avatarUrl: 'https://www.redditstatic.com/avatars/avatar_default_02_FF4500.png'
+                      avatarUrl: DEFAULT_AVATAR
                     }
                   });
                 }
@@ -98,6 +94,10 @@ Devvit.addCustomPostType({
                  
                  (async () => {
                    try {
+                     // Ensure data has the latest authenticated identity if possible
+                     // We trust the client has run hotswap, but we can enforce server-side if needed later.
+                     // For this bridge, we persist what the client sends (which includes hotswapped username/pfp).
+
                      if (payload.cmd === 'create' || payload.cmd === 'update') {
                         // Store in Redis Hash
                         await context.redis.hSet(key, { [payload.data.id]: JSON.stringify(payload.data) });
@@ -113,9 +113,7 @@ Devvit.addCustomPostType({
                             op: payload 
                          });
                      } catch(err) {
-                         // Channel might not be connected yet. 
-                         // We suppress this error so it doesn't look like a DB failure.
-                         console.warn('Realtime sync skipped (channel not ready):', err);
+                         console.warn('Realtime sync skipped:', err);
                      }
                    } catch(e) {
                      console.error('Redis DB Error:', e);

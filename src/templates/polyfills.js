@@ -110,10 +110,12 @@ const _presence = {};
 const _peers = {};
 const _clientId = Math.random().toString(36).substr(2, 9); // Temporary ID until we get real one
 
-// Self Initialization
+// Self Initialization - Default to generic Reddit avatar to avoid CSP issues with WebSim/External URLs
+const DEFAULT_AVATAR = 'https://www.redditstatic.com/avatars/avatar_default_02_FF4500.png';
+
 _peers[_clientId] = { 
     username: 'Player ' + _clientId.substr(0,4), 
-    avatarUrl: 'https://www.redditstatic.com/avatars/avatar_default_02_FF4500.png',
+    avatarUrl: DEFAULT_AVATAR,
     id: _clientId 
 };
 _presence[_clientId] = {};
@@ -296,25 +298,29 @@ class WebsimSocket {
     }
 
     async initialize() {
-        console.log('[WebSim Socket] Connecting to room...');
+        console.log('[WebSim Socket] Connecting to room & Syncing Identity...');
         
         // Sync with Reddit Identity (Hotswap)
+        // We prioritize this to ensure "ServerCallRequired" or other auth issues are resolved 
+        // before we announce ourselves to the room.
         if (window.websim && window.websim.getCurrentUser) {
             try {
                 const user = await window.websim.getCurrentUser();
-                if (user) {
+                if (user && user.username) {
+                    console.log('[WebSim Socket] Hotswapped Identity:', user.username);
                     this.peers[this.clientId].username = user.username;
-                    this.peers[this.clientId].avatarUrl = user.avatar_url; // Note: websim api uses snake_case, internal uses camel
-                    this.peers[this.clientId].redditId = user.id; // Store real ID for peers
+                    // Ensure we use the safe URL provided by the bridge (which handles CSP)
+                    this.peers[this.clientId].avatarUrl = user.avatar_url || DEFAULT_AVATAR;
+                    this.peers[this.clientId].redditId = user.id; 
                 }
             } catch(e) {
-                console.warn('[WebSim Socket] Identity sync failed, using default:', e);
+                console.warn('[WebSim Socket] Identity sync warning (using Guest):', e);
             }
         }
 
         this.connected = true;
         
-        // Announce join to peers with real identity
+        // Announce join to peers with finalized identity
         this._sendInternal('join', { 
             username: this.peers[this.clientId].username,
             avatarUrl: this.peers[this.clientId].avatarUrl,
@@ -518,11 +524,32 @@ export const websimStubsJs = `
         // Polyfill upload to prevent crashes
         upload: async (blob) => {
             console.warn('[WebSim Stub] window.websim.upload called. Uploads are not fully supported in WebView.');
-            // Return a local Blob URL to satisfy the promise (image will display, but won't persist)
+            // Return a local Blob URL to satisfy the promise
             return URL.createObjectURL(blob);
         }
       };
     }
+    
+    // Safety check for WebSim Avatar URLs in existing DOM elements (CSP Fix)
+    // Some games might hardcode 'https://images.websim.com' in their HTML/JS
+    // We try to observe and hot-swap them to the default Reddit avatar to prevent 403s/console spam.
+    try {
+        const observer = new MutationObserver((mutations) => {
+            mutations.forEach(mutation => {
+                mutation.addedNodes.forEach(node => {
+                    if (node.tagName === 'IMG' && node.src && node.src.includes('websim.com/avatar')) {
+                         node.src = 'https://www.redditstatic.com/avatars/avatar_default_02_FF4500.png';
+                    }
+                });
+                if (mutation.type === 'attributes' && mutation.attributeName === 'src') {
+                    if (mutation.target.src && mutation.target.src.includes('websim.com/avatar')) {
+                        mutation.target.src = 'https://www.redditstatic.com/avatars/avatar_default_02_FF4500.png';
+                    }
+                }
+            });
+        });
+        observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['src'] });
+    } catch(e) {}
 
     // CORS Proxy Interceptor
     // Many WebSim games use proxy services to fetch external images. Devvit CSP blocks these.
