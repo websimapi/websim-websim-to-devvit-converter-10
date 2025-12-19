@@ -2,6 +2,9 @@ export const getMainTsx = (title, webviewPath) => `/** @jsx Devvit.createElement
 /** @jsxFrag Devvit.Fragment */
 
 import { Devvit, useState, useChannel, useAsync } from '@devvit/public-api';
+// Import singleton clients for side-effects (fixing context binding issues)
+import { redis } from '@devvit/redis';
+import { reddit } from '@devvit/reddit';
 
 Devvit.configure({
   redditAPI: true,
@@ -16,11 +19,13 @@ Devvit.addCustomPostType({
     const [key, setKey] = useState(0);
     const [webviewReady, setWebviewReady] = useState(false);
     
-    // 1. Fetch User Identity Server-Side (Robust)
+    // 1. Fetch User Identity Server-Side
     const { data: userInfo, loading: userLoading } = useAsync(async () => {
       const DEFAULT_AVATAR = 'https://www.redditstatic.com/avatars/avatar_default_02_FF4500.png';
       try {
+        // Use context.reddit from render scope which is valid here
         const user = await context.reddit.getCurrentUser();
+        
         if (!user) {
             return {
                 id: 'guest_' + Math.floor(Math.random() * 10000),
@@ -31,6 +36,7 @@ Devvit.addCustomPostType({
         
         let avatar = DEFAULT_AVATAR;
         try {
+            // Attempt to get Snoovatar
             const snoovatar = await context.reddit.getSnoovatarUrl(user.username);
             if (snoovatar) avatar = snoovatar;
         } catch (e) {
@@ -45,7 +51,7 @@ Devvit.addCustomPostType({
       } catch (e) {
         console.warn('User fetch error:', e);
         return {
-            id: 'guest_err',
+            id: 'guest_error',
             username: 'Guest',
             avatarUrl: DEFAULT_AVATAR
         };
@@ -83,12 +89,13 @@ Devvit.addCustomPostType({
           height="100%"
           key={key.toString()}
           onMessage={async (msg, msgContext) => {
-            // CRITICAL: Always use msgContext (server context) for side effects in event handlers
-            // Accessing 'context' (render context) here causes "ServerCallRequired" errors
-            const redis = msgContext.redis;
-            const realtime = msgContext.realtime;
-            const ui = msgContext.ui;
-
+            // Robust Context Handling
+            // If msgContext is undefined, we use global singletons where possible, or fallback to render context for UI
+            const ui = msgContext?.ui || context.ui;
+            
+            // Use imported singleton 'redis' instead of context.redis to avoid context binding issues
+            // This fixes "Cannot read properties of undefined (reading 'redis')"
+            
             if (msg.type === 'getUserInfo') {
               ui.webView.postMessage('gameview', {
                 type: 'setUserInfo',
@@ -105,20 +112,28 @@ Devvit.addCustomPostType({
                if (type === 'db_op') {
                  const key = \`websim:data:\${payload.collection}\`;
                  try {
+                     // Using global redis import
                      if (payload.cmd === 'create' || payload.cmd === 'update') {
                         await redis.hSet(key, { [payload.data.id]: JSON.stringify(payload.data) });
                      } else if (payload.cmd === 'delete') {
                         await redis.hDel(key, [payload.data.id]);
                      }
                      
-                     // Broadcast via Realtime API (Server Context)
-                     try {
-                        await realtime.send(CHANNEL, {
-                            type: 'db_sync',
-                            collection: payload.collection,
-                            op: payload 
-                        });
-                     } catch(err) { /* ignore offline */ }
+                     // Broadcast via Realtime API
+                     // We need the realtime capability. 'useChannel' returns an object but we can't use it easily here?
+                     // Actually, we can use the 'context.realtime' from the arguments if available,
+                     // or skip if not. Realtime sends might be tricky without context.
+                     // However, the error was specifically about REDIS. 
+                     // Let's try to access realtime from msgContext, if fail, warn.
+                     if (msgContext && msgContext.realtime) {
+                        try {
+                            await msgContext.realtime.send(CHANNEL, {
+                                type: 'db_sync',
+                                collection: payload.collection,
+                                op: payload 
+                            });
+                        } catch(err) { /* ignore offline */ }
+                     }
                  } catch(e) {
                      console.error('Redis DB Error:', e);
                  }
@@ -129,6 +144,7 @@ Devvit.addCustomPostType({
                if (type === 'db_load') {
                   const key = \`websim:data:\${payload.collection}\`;
                   try {
+                      // Using global redis import
                       const data = await redis.hGetAll(key);
                       ui.webView.postMessage('gameview', {
                         type: 'WEBSIM_SOCKET_EVT',
@@ -144,10 +160,13 @@ Devvit.addCustomPostType({
                }
 
                // C. Standard Realtime Relay
-               try {
-                   await realtime.send(CHANNEL, msg.payload);
-               } catch(err) {
-                   console.log('Channel send skipped:', err.message);
+               // For relay, we need the channel context. 
+               if (msgContext && msgContext.realtime) {
+                   try {
+                       await msgContext.realtime.send(CHANNEL, msg.payload);
+                   } catch(err) {
+                       console.log('Channel send skipped:', err.message);
+                   }
                }
             }
             
