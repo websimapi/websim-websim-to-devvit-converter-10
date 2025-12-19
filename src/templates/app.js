@@ -1,7 +1,7 @@
 export const getMainTsx = (title, webviewPath) => `/** @jsx Devvit.createElement */
 /** @jsxFrag Devvit.Fragment */
 
-import { Devvit, useState, useChannel } from '@devvit/public-api';
+import { Devvit, useState, useChannel, useAsync } from '@devvit/public-api';
 
 Devvit.configure({
   redditAPI: true,
@@ -14,8 +14,44 @@ Devvit.addCustomPostType({
   height: 'tall',
   render: (context) => {
     const [key, setKey] = useState(0);
+    const [webviewReady, setWebviewReady] = useState(false);
     
-    // Realtime Channel Bridge
+    // 1. Fetch User Identity Server-Side (Robust)
+    const { data: userInfo } = useAsync(async () => {
+      const DEFAULT_AVATAR = 'https://www.redditstatic.com/avatars/avatar_default_02_FF4500.png';
+      try {
+        const user = await context.reddit.getCurrentUser();
+        if (!user) {
+            return {
+                id: 'guest_' + Math.floor(Math.random() * 10000),
+                username: 'Guest',
+                avatarUrl: DEFAULT_AVATAR
+            };
+        }
+        
+        let snoovatar = null;
+        try {
+            snoovatar = await context.reddit.getSnoovatarUrl(user.username);
+        } catch (e) {
+            console.warn('Snoovatar fetch failed:', e);
+        }
+
+        return {
+            id: user.id,
+            username: user.username,
+            avatarUrl: snoovatar || DEFAULT_AVATAR
+        };
+      } catch (e) {
+        console.warn('User fetch error:', e);
+        return {
+            id: 'guest_err',
+            username: 'Guest',
+            avatarUrl: DEFAULT_AVATAR
+        };
+      }
+    });
+
+    // 2. Realtime Channel Bridge
     const channel = useChannel({
       name: 'websim_global',
       onMessage: (msg) => {
@@ -38,48 +74,23 @@ Devvit.addCustomPostType({
           width="100%"
           height="100%"
           key={key.toString()}
-          onMessage={(msg) => {
+          onMessage={async (msg, msgContext) => {
+            // Use handler context if provided (Server Context), else fallback to render context
+            const ctx = msgContext || context;
+
             // 0. Handle User Info Request (Identity Hotswap)
             if (msg.type === 'getUserInfo') {
-              (async () => {
-                const DEFAULT_AVATAR = 'https://www.redditstatic.com/avatars/avatar_default_02_FF4500.png';
-                try {
-                  const currUser = await context.reddit.getCurrentUser();
-                  
-                  if (currUser) {
-                    let snoovatar = null;
-                    try {
-                        // Robustly fetch Snoovatar
-                        snoovatar = await context.reddit.getSnoovatarUrl(currUser.username);
-                    } catch (err) {
-                        console.warn('Failed to fetch snoovatar:', err);
-                    }
-
-                    context.ui.webView.postMessage('gameview', {
-                        type: 'setUserInfo',
-                        payload: {
-                            id: currUser.id,
-                            username: currUser.username,
-                            avatarUrl: snoovatar || DEFAULT_AVATAR
-                        }
-                    });
-                  } else {
-                    throw new Error("No user logged in");
-                  }
-                } catch (e) {
-                  // If ServerCallRequired or other error, fallback to Guest gracefully
-                  console.warn('Identity Sync Fallback:', e);
-                  
-                  context.ui.webView.postMessage('gameview', {
-                    type: 'setUserInfo',
-                    payload: {
-                      id: 'guest_' + Math.floor(Math.random() * 10000),
-                      username: 'Guest',
-                      avatarUrl: DEFAULT_AVATAR
-                    }
-                  });
-                }
-              })();
+              // Send the pre-fetched userInfo if available, otherwise minimal guest
+              const payload = userInfo || {
+                  id: 'guest_pending',
+                  username: 'Loading...',
+                  avatarUrl: 'https://www.redditstatic.com/avatars/avatar_default_02_FF4500.png'
+              };
+              
+              ctx.ui.webView.postMessage('gameview', {
+                type: 'setUserInfo',
+                payload
+              });
               return;
             }
 
@@ -92,55 +103,44 @@ Devvit.addCustomPostType({
                  // payload: { cmd: 'create'|'update'|'delete', collection: string, data: object }
                  const key = \`websim:data:\${payload.collection}\`;
                  
-                 (async () => {
-                   try {
-                     // Ensure data has the latest authenticated identity if possible
-                     // We trust the client has run hotswap, but we can enforce server-side if needed later.
-                     // For this bridge, we persist what the client sends (which includes hotswapped username/pfp).
-
+                 try {
                      if (payload.cmd === 'create' || payload.cmd === 'update') {
-                        // Store in Redis Hash
-                        await context.redis.hSet(key, { [payload.data.id]: JSON.stringify(payload.data) });
+                        await ctx.redis.hSet(key, { [payload.data.id]: JSON.stringify(payload.data) });
                      } else if (payload.cmd === 'delete') {
-                        await context.redis.hDel(key, [payload.data.id]);
+                        await ctx.redis.hDel(key, [payload.data.id]);
                      }
                      
                      // Broadcast change to all clients (Sync)
-                     try {
-                         await channel.send({
-                            type: 'db_sync',
-                            collection: payload.collection,
-                            op: payload 
-                         });
-                     } catch(err) {
-                         console.warn('Realtime sync skipped:', err);
-                     }
-                   } catch(e) {
+                     // Note: channel.send might need 'context' from render to work if msgContext doesn't have it?
+                     // Usually useChannel returns a stable object.
+                     await channel.send({
+                        type: 'db_sync',
+                        collection: payload.collection,
+                        op: payload 
+                     });
+                 } catch(e) {
                      console.error('Redis DB Error:', e);
-                   }
-                 })();
+                 }
                  return;
                }
 
                // B. Initial Data Load Request
                if (type === 'db_load') {
                   const key = \`websim:data:\${payload.collection}\`;
-                  (async () => {
-                    try {
-                      const data = await context.redis.hGetAll(key);
-                      // Send back to THIS client only (via webView.postMessage, not channel broadcast)
-                      context.ui.webView.postMessage('gameview', {
+                  try {
+                      const data = await ctx.redis.hGetAll(key);
+                      // Send back to THIS client only
+                      ctx.ui.webView.postMessage('gameview', {
                         type: 'WEBSIM_SOCKET_EVT',
                         payload: {
                           type: 'db_dump',
                           collection: payload.collection,
-                          data: data || {} // Redis returns null/undefined sometimes? usually {}
+                          data: data || {} 
                         }
                       });
-                    } catch(e) {
+                  } catch(e) {
                       console.error('Redis Load Error:', e);
-                    }
-                  })();
+                  }
                   return;
                }
 

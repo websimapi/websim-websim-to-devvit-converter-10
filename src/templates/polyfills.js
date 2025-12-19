@@ -530,25 +530,41 @@ export const websimStubsJs = `
       };
     }
     
-    // Safety check for WebSim Avatar URLs in existing DOM elements (CSP Fix)
-    // Some games might hardcode 'https://images.websim.com' in their HTML/JS
-    // We try to observe and hot-swap them to the default Reddit avatar to prevent 403s/console spam.
+    // Safety check for WebSim Avatar URLs (CSP Fix)
+    // We actively replace blocked avatar URLs and handle load errors
+    const DEFAULT_AVATAR = 'https://www.redditstatic.com/avatars/avatar_default_02_FF4500.png';
+
+    function checkImage(img) {
+        if (!img.src) return;
+        if (img.src.includes('websim.com/avatar') || img.src.includes('images.websim.com')) {
+            img.src = DEFAULT_AVATAR;
+        }
+        // Attach error handler if not present (to catch CSP blocks)
+        if (!img.hasAttribute('data-websim-fix')) {
+            img.setAttribute('data-websim-fix', 'true');
+            img.addEventListener('error', () => {
+                if (img.src !== DEFAULT_AVATAR) img.src = DEFAULT_AVATAR;
+            }, { once: true });
+        }
+    }
+
     try {
+        // Observer for new images
         const observer = new MutationObserver((mutations) => {
             mutations.forEach(mutation => {
                 mutation.addedNodes.forEach(node => {
-                    if (node.tagName === 'IMG' && node.src && node.src.includes('websim.com/avatar')) {
-                         node.src = 'https://www.redditstatic.com/avatars/avatar_default_02_FF4500.png';
-                    }
+                    if (node.tagName === 'IMG') checkImage(node);
+                    if (node.querySelectorAll) node.querySelectorAll('img').forEach(checkImage);
                 });
                 if (mutation.type === 'attributes' && mutation.attributeName === 'src') {
-                    if (mutation.target.src && mutation.target.src.includes('websim.com/avatar')) {
-                        mutation.target.src = 'https://www.redditstatic.com/avatars/avatar_default_02_FF4500.png';
-                    }
+                    checkImage(mutation.target);
                 }
             });
         });
         observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['src'] });
+        
+        // Check existing
+        document.querySelectorAll('img').forEach(checkImage);
     } catch(e) {}
 
     // CORS Proxy Interceptor
