@@ -483,11 +483,12 @@ export const websimStubsJs = `
         if (userInfoPromise) return userInfoPromise;
         userInfoPromise = new Promise((resolve) => {
             const handler = (e) => {
-                if (e.data && e.data.type === 'setUserInfo') {
+                // Handle direct message or wrapped payload
+                const data = e.data.type === 'gameview' ? e.data.payload : e.data;
+                
+                if (data && data.type === 'setUserInfo') {
                     window.removeEventListener('message', handler);
-                    // Ensure we return the correct camelCase properties for internal use,
-                    // but mapped to snake_case for WebSim API compat below.
-                    resolve(e.data.payload);
+                    resolve(data.payload);
                 }
             };
             window.addEventListener('message', handler);
@@ -497,19 +498,21 @@ export const websimStubsJs = `
                 window.parent.postMessage({ type: 'getUserInfo' }, '*');
             }
             
-            // Fast Fallback for dev mode / tests, but wait 5s for real production load
+            // Fast Fallback for dev mode / tests
             setTimeout(() => {
                 console.warn('[WebSim Stub] Identity sync timed out. Using Fallback.');
                 resolve({
                     id: 'guest_' + Math.floor(Math.random()*1000),
                     username: 'Guest',
-                    // Use Reddit static default, NEVER websim domain
                     avatarUrl: 'https://www.redditstatic.com/avatars/avatar_default_02_FF4500.png'
                 });
             }, 5000);
         });
         return userInfoPromise;
     }
+
+    // Initialize Identity immediately if possible
+    getUserInfo().catch(() => {});
 
     // Ensure we strictly overwrite any existing websim object if it lacks the proper bridge
     if (!window.websim || !window.websim._bridged) {
