@@ -1,5 +1,5 @@
 export * from './templates/config.js';
-export * from './templates/app.js';
+export * from './templates/app.js'; // Exports getMainTsx and getServerTs
 export * from './templates/polyfills.js';
 // Export websimPackageJs is handled by * export
 export * from './templates/scripts.js';
