@@ -301,15 +301,15 @@ class WebsimSocket {
         console.log('[WebSim Socket] Connecting to room & Syncing Identity...');
         
         // Sync with Reddit Identity (Hotswap)
-        // We prioritize this to ensure "ServerCallRequired" or other auth issues are resolved 
-        // before we announce ourselves to the room.
+        // We MUST wait for this to prevent using the random guest identity
+        // or constructing bad WebSim avatar URLs.
         if (window.websim && window.websim.getCurrentUser) {
             try {
                 const user = await window.websim.getCurrentUser();
                 if (user && user.username) {
                     console.log('[WebSim Socket] Hotswapped Identity:', user.username);
                     this.peers[this.clientId].username = user.username;
-                    // Ensure we use the safe URL provided by the bridge (which handles CSP)
+                    // Properly use the Reddit-provided avatar URL (Snoovatar or Default)
                     this.peers[this.clientId].avatarUrl = user.avatar_url || DEFAULT_AVATAR;
                     this.peers[this.clientId].redditId = user.id; 
                 }
@@ -485,6 +485,8 @@ export const websimStubsJs = `
             const handler = (e) => {
                 if (e.data && e.data.type === 'setUserInfo') {
                     window.removeEventListener('message', handler);
+                    // Ensure we return the correct camelCase properties for internal use,
+                    // but mapped to snake_case for WebSim API compat below.
                     resolve(e.data.payload);
                 }
             };
@@ -495,26 +497,31 @@ export const websimStubsJs = `
                 window.parent.postMessage({ type: 'getUserInfo' }, '*');
             }
             
-            // Fallback after 3s (in case not running in Devvit or timeout)
+            // Fast Fallback for dev mode / tests, but wait 5s for real production load
             setTimeout(() => {
+                console.warn('[WebSim Stub] Identity sync timed out. Using Fallback.');
                 resolve({
-                    id: 'guest_' + Math.random().toString(36).substr(2,9),
-                    username: 'Player',
+                    id: 'guest_' + Math.floor(Math.random()*1000),
+                    username: 'Guest',
+                    // Use Reddit static default, NEVER websim domain
                     avatarUrl: 'https://www.redditstatic.com/avatars/avatar_default_02_FF4500.png'
                 });
-            }, 3000);
+            }, 5000);
         });
         return userInfoPromise;
     }
 
-    if (!window.websim) {
+    // Ensure we strictly overwrite any existing websim object if it lacks the proper bridge
+    if (!window.websim || !window.websim._bridged) {
       window.websim = {
+        _bridged: true,
         getCurrentUser: async () => {
             const u = await getUserInfo();
             return {
                 id: u.id,
                 username: u.username,
-                avatar_url: u.avatarUrl // WebSim API standard is snake_case
+                // Critical: Ensure this is the Reddit Snoovatar/Default URL, not a WebSim generated one
+                avatar_url: u.avatarUrl 
             };
         },
         getProject: async () => ({

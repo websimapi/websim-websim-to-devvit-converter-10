@@ -17,7 +17,6 @@ Devvit.addCustomPostType({
     const [webviewReady, setWebviewReady] = useState(false);
     
     // 1. Fetch User Identity Server-Side (Robust)
-    // We block rendering until this is ready to ensure correct hotswapping.
     const { data: userInfo, loading: userLoading } = useAsync(async () => {
       const DEFAULT_AVATAR = 'https://www.redditstatic.com/avatars/avatar_default_02_FF4500.png';
       try {
@@ -30,7 +29,6 @@ Devvit.addCustomPostType({
             };
         }
         
-        // Try to get Snoovatar, fallback to default
         let avatar = DEFAULT_AVATAR;
         try {
             const snoovatar = await context.reddit.getSnoovatarUrl(user.username);
@@ -55,10 +53,10 @@ Devvit.addCustomPostType({
     });
 
     // 2. Realtime Channel Bridge
+    // We subscribe here to receive messages, but we publish via the event context in onMessage
     const channel = useChannel({
       name: 'websim_global',
       onMessage: (msg) => {
-        // Forward realtime events to WebView
         context.ui.webView.postMessage('gameview', {
           type: 'WEBSIM_SOCKET_EVT',
           payload: msg
@@ -66,7 +64,6 @@ Devvit.addCustomPostType({
       },
     });
 
-    // Subscribe on mount
     channel.subscribe();
 
     if (userLoading || !userInfo) {
@@ -86,59 +83,54 @@ Devvit.addCustomPostType({
           height="100%"
           key={key.toString()}
           onMessage={async (msg, msgContext) => {
-            // Use handler context if provided (Server Context), else fallback to render context
-            const ctx = msgContext || context;
+            // CRITICAL: Always use msgContext (server context) for side effects in event handlers
+            // Accessing 'context' (render context) here causes "ServerCallRequired" errors
+            const redis = msgContext.redis;
+            const realtime = msgContext.realtime;
+            const ui = msgContext.ui;
 
-            // 0. Handle User Info Request (Identity Hotswap)
             if (msg.type === 'getUserInfo') {
-              // User info is guaranteed to be loaded now
-              ctx.ui.webView.postMessage('gameview', {
+              ui.webView.postMessage('gameview', {
                 type: 'setUserInfo',
                 payload: userInfo
               });
               return;
             }
 
-            // 1. Handle Realtime Sends from WebView
             if (msg.type === 'WEBSIM_SOCKET_MSG') {
                const { type, payload } = msg.payload || {};
+               const CHANNEL = 'websim_global';
 
                // A. Database Operations (Redis Bridge)
                if (type === 'db_op') {
-                 // payload: { cmd: 'create'|'update'|'delete', collection: string, data: object }
                  const key = \`websim:data:\${payload.collection}\`;
-                 
                  try {
                      if (payload.cmd === 'create' || payload.cmd === 'update') {
-                        await ctx.redis.hSet(key, { [payload.data.id]: JSON.stringify(payload.data) });
+                        await redis.hSet(key, { [payload.data.id]: JSON.stringify(payload.data) });
                      } else if (payload.cmd === 'delete') {
-                        await ctx.redis.hDel(key, [payload.data.id]);
+                        await redis.hDel(key, [payload.data.id]);
                      }
                      
-                     // Broadcast change to all clients (Sync)
-                     // We ignore send errors to prevent crashing the game flow
+                     // Broadcast via Realtime API (Server Context)
                      try {
-                        await channel.send({
+                        await realtime.send(CHANNEL, {
                             type: 'db_sync',
                             collection: payload.collection,
                             op: payload 
                         });
-                     } catch(err) {
-                        console.log('Realtime sync skipped:', err.message);
-                     }
+                     } catch(err) { /* ignore offline */ }
                  } catch(e) {
                      console.error('Redis DB Error:', e);
                  }
                  return;
                }
 
-               // B. Initial Data Load Request
+               // B. Initial Data Load
                if (type === 'db_load') {
                   const key = \`websim:data:\${payload.collection}\`;
                   try {
-                      const data = await ctx.redis.hGetAll(key);
-                      // Send back to THIS client only
-                      ctx.ui.webView.postMessage('gameview', {
+                      const data = await redis.hGetAll(key);
+                      ui.webView.postMessage('gameview', {
                         type: 'WEBSIM_SOCKET_EVT',
                         payload: {
                           type: 'db_dump',\n                          collection: payload.collection,
@@ -153,7 +145,7 @@ Devvit.addCustomPostType({
 
                // C. Standard Realtime Relay
                try {
-                   await channel.send(msg.payload);
+                   await realtime.send(CHANNEL, msg.payload);
                } catch(err) {
                    console.log('Channel send skipped:', err.message);
                }
