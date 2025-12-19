@@ -17,7 +17,8 @@ Devvit.addCustomPostType({
     const [webviewReady, setWebviewReady] = useState(false);
     
     // 1. Fetch User Identity Server-Side (Robust)
-    const { data: userInfo } = useAsync(async () => {
+    // We block rendering until this is ready to ensure correct hotswapping.
+    const { data: userInfo, loading: userLoading } = useAsync(async () => {
       const DEFAULT_AVATAR = 'https://www.redditstatic.com/avatars/avatar_default_02_FF4500.png';
       try {
         const user = await context.reddit.getCurrentUser();
@@ -29,9 +30,11 @@ Devvit.addCustomPostType({
             };
         }
         
-        let snoovatar = null;
+        // Try to get Snoovatar, fallback to default
+        let avatar = DEFAULT_AVATAR;
         try {
-            snoovatar = await context.reddit.getSnoovatarUrl(user.username);
+            const snoovatar = await context.reddit.getSnoovatarUrl(user.username);
+            if (snoovatar) avatar = snoovatar;
         } catch (e) {
             console.warn('Snoovatar fetch failed:', e);
         }
@@ -39,7 +42,7 @@ Devvit.addCustomPostType({
         return {
             id: user.id,
             username: user.username,
-            avatarUrl: snoovatar || DEFAULT_AVATAR
+            avatarUrl: avatar
         };
       } catch (e) {
         console.warn('User fetch error:', e);
@@ -66,6 +69,14 @@ Devvit.addCustomPostType({
     // Subscribe on mount
     channel.subscribe();
 
+    if (userLoading || !userInfo) {
+        return (
+            <vstack height="100%" width="100%" alignment="center middle">
+                <text>Loading User Profile...</text>
+            </vstack>
+        );
+    }
+
     return (
       <vstack height="100%" width="100%" alignment="center middle">
         <webview
@@ -80,23 +91,17 @@ Devvit.addCustomPostType({
 
             // 0. Handle User Info Request (Identity Hotswap)
             if (msg.type === 'getUserInfo') {
-              // Send the pre-fetched userInfo if available, otherwise minimal guest
-              const payload = userInfo || {
-                  id: 'guest_pending',
-                  username: 'Loading...',
-                  avatarUrl: 'https://www.redditstatic.com/avatars/avatar_default_02_FF4500.png'
-              };
-              
+              // User info is guaranteed to be loaded now
               ctx.ui.webView.postMessage('gameview', {
                 type: 'setUserInfo',
-                payload
+                payload: userInfo
               });
               return;
             }
 
             // 1. Handle Realtime Sends from WebView
             if (msg.type === 'WEBSIM_SOCKET_MSG') {
-               const { type, payload, senderId } = msg.payload || {};
+               const { type, payload } = msg.payload || {};
 
                // A. Database Operations (Redis Bridge)
                if (type === 'db_op') {
@@ -111,13 +116,16 @@ Devvit.addCustomPostType({
                      }
                      
                      // Broadcast change to all clients (Sync)
-                     // Note: channel.send might need 'context' from render to work if msgContext doesn't have it?
-                     // Usually useChannel returns a stable object.
-                     await channel.send({
-                        type: 'db_sync',
-                        collection: payload.collection,
-                        op: payload 
-                     });
+                     // We ignore send errors to prevent crashing the game flow
+                     try {
+                        await channel.send({
+                            type: 'db_sync',
+                            collection: payload.collection,
+                            op: payload 
+                        });
+                     } catch(err) {
+                        console.log('Realtime sync skipped:', err.message);
+                     }
                  } catch(e) {
                      console.error('Redis DB Error:', e);
                  }
@@ -133,8 +141,7 @@ Devvit.addCustomPostType({
                       ctx.ui.webView.postMessage('gameview', {
                         type: 'WEBSIM_SOCKET_EVT',
                         payload: {
-                          type: 'db_dump',
-                          collection: payload.collection,
+                          type: 'db_dump',\n                          collection: payload.collection,
                           data: data || {} 
                         }
                       });
@@ -145,7 +152,11 @@ Devvit.addCustomPostType({
                }
 
                // C. Standard Realtime Relay
-               channel.send(msg.payload);
+               try {
+                   await channel.send(msg.payload);
+               } catch(err) {
+                   console.log('Channel send skipped:', err.message);
+               }
             }
             
             // 2. Handle Console Logs
