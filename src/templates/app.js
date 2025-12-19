@@ -45,17 +45,31 @@ Devvit.addCustomPostType({
                 try {
                   const currUser = await context.reddit.getCurrentUser();
                   if (currUser) {
-                    const snoovatar = await context.reddit.getSnoovatarUrl(currUser.username);
+                    let snoovatar = null;
+                    try {
+                        snoovatar = await context.reddit.getSnoovatarUrl(currUser.username);
+                    } catch (err) {
+                        console.warn('Failed to fetch snoovatar:', err);
+                    }
+
                     context.ui.webView.postMessage('gameview', {
                         type: 'setUserInfo',
                         payload: {
-                        id: currUser.id,
-                        username: currUser.username,
-                        avatarUrl: snoovatar || 'https://www.redditstatic.com/avatars/avatar_default_02_FF4500.png'
+                            id: currUser.id,
+                            username: currUser.username,
+                            avatarUrl: snoovatar || 'https://www.redditstatic.com/avatars/avatar_default_02_FF4500.png'
                         }
                     });
                   } else {
-                    throw new Error("User not logged in");
+                    // Not logged in or guest
+                    context.ui.webView.postMessage('gameview', {
+                        type: 'setUserInfo',
+                        payload: {
+                            id: 'guest',
+                            username: 'Guest',
+                            avatarUrl: 'https://www.redditstatic.com/avatars/avatar_default_02_FF4500.png'
+                        }
+                    });
                   }
                 } catch (e) {
                   console.warn('Could not fetch Reddit user info:', e);
@@ -92,11 +106,17 @@ Devvit.addCustomPostType({
                      }
                      
                      // Broadcast change to all clients (Sync)
-                     await channel.send({
-                        type: 'db_sync',
-                        collection: payload.collection,
-                        op: payload 
-                     });
+                     try {
+                         await channel.send({
+                            type: 'db_sync',
+                            collection: payload.collection,
+                            op: payload 
+                         });
+                     } catch(err) {
+                         // Channel might not be connected yet. 
+                         // We suppress this error so it doesn't look like a DB failure.
+                         console.warn('Realtime sync skipped (channel not ready):', err);
+                     }
                    } catch(e) {
                      console.error('Redis DB Error:', e);
                    }
